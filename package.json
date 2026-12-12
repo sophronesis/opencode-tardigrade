@@ -1,0 +1,14 @@
+{
+  "name": "opencode-tardigrade",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "OpenCode plugin: raw-log agent memory - FTS5 index over opencode's own verbatim session log with Tardigrade's sessions_list/search/read/query tools",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "sync": "bun run src/cli.ts sync",
+    "test": "bun test"
+  },
+  "license": "MIT"
+}

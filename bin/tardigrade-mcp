@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# MCP stdio entry point for Claude Code: runs src/mcp.ts with bun from PATH,
+# else with the bun of the system's pinned nixpkgs registry entry.
+# stdout is the JSON-RPC channel - nothing else may print there.
+here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+if command -v bun >/dev/null 2>&1; then
+  exec bun "$here/src/mcp.ts"
+fi
+exec nix shell nixpkgs#bun --command bun "$here/src/mcp.ts"

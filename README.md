@@ -1,0 +1,116 @@
+# opencode-tardigrade
+
+Raw-log agent memory for opencode (V2 plugin API), after
+[The bitter lesson for agent memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)
+and Tardigrade's `sessions` library
+([clavia-labs/agent-memory-benchmarks](https://github.com/clavia-labs/agent-memory-benchmarks) `lib/sessions.ts`).
+
+The idea: don't compress conversations into curated memories at write time. Keep
+the event log lossless and let the agent search it itself (closed-loop FTS5 + SQL).
+
+The verbatim logs already exist: opencode keeps every session in `opencode.db`,
+Claude Code in `~/.claude/projects/<project>/<session>.jsonl`, claude.ai hands out
+full exports on request. Four conversation sources, plus two for the curated
+memories:
+
+| source | from |
+|---|---|
+| `opencode` | `~/.local/share/opencode/opencode.db` |
+| `claude` | live Claude Code transcripts, `~/.claude/projects` (incl. Task and Workflow subagents) |
+| `archive` | older Claude Code transcripts in the same layout under `$XDG_DATA_HOME/opencode-tardigrade/archive/claude-projects` (copied out of backups and btrfs snapshots), plus `~/.claude/history.jsonl` prompts for sessions with no transcript left (agent `prompt-history`, user turns only) |
+| `web` | claude.ai chats from the official data export (Settings -> Privacy -> Export data), unpacked under `$XDG_DATA_HOME/opencode-tardigrade/web/<export-date>/`; directory `claude.ai` |
+| `claude-memory` | Claude Code auto memory, `<projects or archive dir>/<project>/memory/*.md` (also what opencode-claude-memory reads and writes): one session per file (`claude-memory:<project>/<file>`, title = frontmatter `name`, agent = memory `type` or `index` for MEMORY.md, directory = the project's cwd), one turn (kind `memory`) per distinct version, a `[deleted]` turn when a live file disappears |
+| `web-memory` | claude.ai's memory, `memories/*.json` of the same exports: session `claude.ai-memory/<key>`, one turn per export that changed it |
+
+This plugin:
+
+- tails them (read-only) past their watermarks (opencode: per-session message
+  seq, Claude Code: per-session byte offset, shared by all copies of a
+  transcript since they are append-only prefixes of each other) into
+  `$XDG_DATA_HOME/opencode-tardigrade/index.sqlite`: `sessions`, `turns`
+  (one row per user turn / assistant text / reasoning / tool call with full
+  input+output / error / subagent result / compaction summary, tagged with
+  `source`) and an FTS5 `porter unicode61` index.
+  No LLM, $0 ingest. The first backfill runs in slices so the server never
+  blocks for long (~5s for ~50k turns from both sources)
+- re-syncs right before every tool call (a few ms when incremental)
+- registers Tardigrade's four read-only tools, exposed directly (`codemode: false`):
+  `sessions_list`, `sessions_search`, `sessions_read`, `sessions_query`
+- injects a short system block saying when to search the log, only into
+  sessions where the tools exist (memory-plugin forks run sandboxed and get nothing)
+
+It runs alongside a curated-memory plugin (e.g. opencode-claude-memory): it does
+not write to opencode.db, the transcripts or any memory store, and skips the
+sessions of agents named `opencode-memory-*` (their forks would duplicate every
+transcript). Subagent sessions (opencode child sessions, Claude Code
+`<session>/subagents/agent-*.jsonl`) are indexed as children and hidden unless
+`includeSubagents` is set.
+
+## Install
+
+```json
+"plugins": [
+  { "package": "/home/sph/projects/opencode-tardigrade", "options": {} }
+]
+```
+
+Options: `sourceDb`, `claudeProjectsDir` (default `~/.claude/projects`, `false`
+= skip), `archiveDirs` (default `[$XDG_DATA_HOME/opencode-tardigrade/archive/claude-projects]`),
+`claudeHistory` (default `~/.claude/history.jsonl`, `false` = skip), `webDirs`
+(default `[$XDG_DATA_HOME/opencode-tardigrade/web]`), `claudeMemory` / `webMemory`
+(default `true`), `indexDb`,
+`excludeAgentPrefixes` (default `["opencode-memory-"]`), `injectPrompt` (default `true`).
+
+Adding old conversations: copy `<project>/<session>.jsonl` trees (from a backup,
+a snapshot, another machine) into the archive dir; the next sync picks them up.
+Copies of sessions that are still live are skipped automatically.
+
+Adding claude.ai chats: unzip each export into its own dated dir under the web
+dir (`web/2026-12-06/conversations.json`, `memories/`, ...). Exports are full
+snapshots: a newer one only appends the messages (by uuid) and summaries the
+index doesn't have yet, and a `conversations.json` is re-read only when its size
+or mtime changes. Every message of every edit/retry branch is kept, in time order.
+Indexed: user text + attachment text, assistant text / thinking / tool calls
+(tool results appended to their call, id-less calls of old exports paired in
+order), and claude.ai's own conversation summary as kind `summary`. Skipped:
+injected date notes and token budgets.
+
+No dependencies: `bun:sqlite` comes from opencode's own Bun runtime, tool inputs
+are plain JSON Schema.
+
+## Dev
+
+```sh
+bun test                                   # synthetic opencode.db, both content shapes
+bun run src/cli.ts sync
+bun run src/cli.ts search '{"query":"hydrascale \"1.8.0\""}'
+bun run src/cli.ts read '{"sessionId":"ses_...","fromSeq":10,"toSeq":20}'
+bun run src/cli.ts query '{"sql":"select kind, count(*) from turns group by kind"}'
+```
+
+`TARDIGRADE_SOURCE_DB` / `TARDIGRADE_CLAUDE_DIR` / `TARDIGRADE_ARCHIVE_DIRS` and
+`TARDIGRADE_WEB_DIRS` (colon-separated) / `TARDIGRADE_CLAUDE_MEMORY=0` / `TARDIGRADE_WEB_MEMORY=0` / `TARDIGRADE_CLAUDE_HISTORY` / `TARDIGRADE_INDEX_DB` override
+the paths for the CLI.
+
+## Notes
+
+- opencode moved assistant content from `session_message.data.content` to
+  `session_part` rows in late 2026-11; both shapes are read. A future opencode
+  schema change can break the sync: the tools then keep answering from the old
+  index and report `syncWarning`.
+- The index is append-only like the logs, and outlives them: reverted or
+  deleted opencode messages stay searchable, and so do Claude Code transcripts
+  after Claude Code's `cleanupPeriodDays` (30 by default, minimum 1 - 0 is
+  rejected; use e.g. 3650) deletes them. That is
+  also why deleting `index.sqlite` is no longer a free rebuild: transcripts
+  already cleaned up from disk are gone for good. Schema changes from v2 on must
+  migrate, never drop. The `web` and `web-memory` sources are the exception: their
+  exports stay on disk, so their sessions can be dropped and rebuilt from them.
+- Memory files are mutable, so they are logged as versions: the curated store
+  only holds the current text, the index keeps every version it saw (from the
+  first sync on) and deleted memories, with dates. A version is the file text;
+  a file is re-read only when its size or mtime changes.
+- Claude Code tool results arrive on a later line than their `tool_use`; they are
+  appended to the call's turn, so tool turns look the same for both sources.
+- An unfinished assistant message is held back while the session was touched in
+  the last 10 minutes (it may still be streaming).
