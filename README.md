@@ -1,9 +1,12 @@
 # opencode-tardigrade
 
-Raw-log agent memory for opencode (V2 plugin API), after
+Raw-log agent memory for opencode (V2 plugin API) and Claude Code (MCP), after
 [The bitter lesson for agent memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory)
 and Tardigrade's `sessions` library
 ([clavia-labs/agent-memory-benchmarks](https://github.com/clavia-labs/agent-memory-benchmarks) `lib/sessions.ts`).
+
+See [INSTALL.md](INSTALL.md) for the complete install guide (opencode plugin,
+Claude Code MCP server, archive + claude.ai import, env overrides).
 
 The idea: don't compress conversations into curated memories at write time. Keep
 the event log lossless and let the agent search it itself (closed-loop FTS5 + SQL).
@@ -45,6 +48,22 @@ sessions of agents named `opencode-memory-*` (their forks would duplicate every
 transcript). Subagent sessions (opencode child sessions, Claude Code
 `<session>/subagents/agent-*.jsonl`) are indexed as children and hidden unless
 `includeSubagents` is set.
+
+## MCP mode (Claude Code)
+
+The same four tools over the same index are also exposed as a stdio MCP
+server (`src/mcp.ts`, raw newline-delimited JSON-RPC 2.0, no SDK), so Claude
+Code or any other MCP client can search the same log:
+
+```sh
+claude mcp add --scope user tardigrade -- /path/to/opencode-tardigrade/bin/tardigrade-mcp
+```
+
+`bin/tardigrade-mcp` runs `src/mcp.ts` with bun from PATH (falling back to
+`nix shell nixpkgs#bun`); paths come from the `TARDIGRADE_*` env vars
+([`src/env.ts`](src/env.ts)). Every tool call syncs first, like the plugin,
+and sync runs under `BEGIN IMMEDIATE` - any number of MCP servers and
+opencode plugin instances can share one index safely.
 
 ## Install
 
