@@ -25,6 +25,7 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { sync, type SyncOptions } from "./indexer.js"
 import { claudeHome, defaultClaudeProjectsDir } from "./sources/claude.js"
+import { defaultShellPaths } from "./sources/shell.js"
 import { DEFAULT_POLICY, TOOL_SPECS } from "./tools.js"
 
 const dataHome = process.env.XDG_DATA_HOME || join(homedir(), ".local/share")
@@ -35,7 +36,7 @@ const SLICE_MESSAGES = 2_000
 function systemBlock(sessionID: string): string {
   return [
     "# Session log (raw memory)",
-    "Every past opencode and Claude Code session on this machine (all projects) is kept verbatim - user turns, assistant replies, reasoning, tool calls with their full input and output - and indexed for search through the sessions_* tools (each hit says its source: opencode, claude, archive = older Claude Code conversations recovered from backups, some only as the user's prompts, web = claude.ai chats from the data export; plus every version of the curated memories, deleted ones included: claude-memory = Claude Code auto-memory files, web-memory = claude.ai's memory):",
+    "Every past opencode and Claude Code session on this machine (all projects) is kept verbatim - user turns, assistant replies, reasoning, tool calls with their full input and output - and indexed for search through the sessions_* tools (each hit says its source: opencode, claude, archive = older Claude Code conversations recovered from backups, some only as the user's prompts, web = claude.ai chats from the data export; plus every version of the curated memories, deleted ones included: claude-memory = Claude Code auto-memory files, web-memory = claude.ai's memory; and, if turned on, shell/zsh = commands the user typed in zsh, with cwd and exit code where known, credentials redacted. Those rarely rank next to session text: set source \"shell/zsh\" when asking what the user ran by hand):",
     "- sessions_search: FTS5 full-text search, returns sessionId + seq + snippet",
     "- sessions_read: verbatim window of turns around a seq",
     "- sessions_list: sessions by date/project, newest first",
@@ -60,6 +61,7 @@ export default {
       webDirs: Array.isArray(o.webDirs) ? o.webDirs.map(String) : [join(dataHome, "opencode-tardigrade/web")],
       claudeMemory: o.claudeMemory !== false,
       webMemory: o.webMemory !== false,
+      shell: defaultShellPaths(homedir(), dataHome),
       indexDb: typeof o.indexDb === "string" ? o.indexDb : join(dataHome, "opencode-tardigrade/index.sqlite"),
       excludeAgentPrefixes: Array.isArray(o.excludeAgentPrefixes) ? o.excludeAgentPrefixes.map(String) : ["opencode-memory-"],
     }

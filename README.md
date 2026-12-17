@@ -13,8 +13,8 @@ the event log lossless and let the agent search it itself (closed-loop FTS5 + SQ
 
 The verbatim logs already exist: opencode keeps every session in `opencode.db`,
 Claude Code in `~/.claude/projects/<project>/<session>.jsonl`, claude.ai hands out
-full exports on request. Four conversation sources, plus two for the curated
-memories:
+full exports on request. Four conversation sources, two for the curated memories
+and, opt-in, the shell history:
 
 | source | from |
 |---|---|
@@ -24,6 +24,7 @@ memories:
 | `web` | claude.ai chats from the official data export (Settings -> Privacy -> Export data), unpacked under `$XDG_DATA_HOME/opencode-tardigrade/web/<export-date>/`; directory `claude.ai` |
 | `claude-memory` | Claude Code auto memory, `<projects or archive dir>/<project>/memory/*.md` (also what opencode-claude-memory reads and writes): one session per file (`claude-memory:<project>/<file>`, title = frontmatter `name`, agent = memory `type` or `index` for MEMORY.md, directory = the project's cwd), one turn (kind `memory`) per distinct version, a `[deleted]` turn when a live file disappears |
 | `web-memory` | claude.ai's memory, `memories/*.json` of the same exports: session `claude.ai-memory/<key>`, one turn per export that changed it |
+| `shell/zsh` | commands typed in zsh, merged from atuin, a preexec log and `~/.zsh_history`, credentials redacted: one session per day (`shell/zsh:<date>`), one turn (kind `shell`) per command, with cwd, exit code and duration where known. Off until [`bin/tardigrade-shell`](bin/tardigrade-shell) turns it on |
 
 This plugin:
 
@@ -94,6 +95,19 @@ Indexed: user text + attachment text, assistant text / thinking / tool calls
 order), and claude.ai's own conversation summary as kind `summary`. Skipped:
 injected date notes and token budgets.
 
+Adding the zsh history: run `bin/tardigrade-shell` once, every later sync keeps it
+current. `--dry-run` prints counts and the redacted commands and writes nothing,
+`--off` removes the source again. It merges atuin's `history.db`, `~/.zsh_history`
+and, if there is one, `~/zsh/.fullhistory`: a `<pid> <iso time> <command>` line per
+command from a preexec hook (`echo "$$ $(date +%FT%T%z) $1"`). Credentials are taken
+out before anything is written ([`src/redact.ts`](src/redact.ts)), but by pattern:
+one can slip through, and agents can read whatever is in the index. Also left out
+are commands with a leading space and lines that could be a password typed at the
+wrong prompt (first word never worked and is no known program, no options or paths).
+Unlike the logs it is a mirror: a command gone from all three files is gone from the
+index after the next sync. Single commands rarely rank next to session text, so
+search them with `source: "shell/zsh"`.
+
 No dependencies: `bun:sqlite` comes from opencode's own Bun runtime, tool inputs
 are plain JSON Schema.
 
@@ -108,7 +122,8 @@ bun run src/cli.ts query '{"sql":"select kind, count(*) from turns group by kind
 ```
 
 `TARDIGRADE_SOURCE_DB` / `TARDIGRADE_CLAUDE_DIR` / `TARDIGRADE_ARCHIVE_DIRS` and
-`TARDIGRADE_WEB_DIRS` (colon-separated) / `TARDIGRADE_CLAUDE_MEMORY=0` / `TARDIGRADE_WEB_MEMORY=0` / `TARDIGRADE_CLAUDE_HISTORY` / `TARDIGRADE_INDEX_DB` override
+`TARDIGRADE_WEB_DIRS` (colon-separated) / `TARDIGRADE_CLAUDE_MEMORY=0` / `TARDIGRADE_WEB_MEMORY=0` / `TARDIGRADE_CLAUDE_HISTORY` / `TARDIGRADE_INDEX_DB` /
+`TARDIGRADE_ATUIN_DB` / `TARDIGRADE_FULL_HISTORY` / `TARDIGRADE_ZSH_HISTORY` override
 the paths for the CLI.
 
 ## Notes

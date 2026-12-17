@@ -11,12 +11,14 @@
  * Code transcripts copied out of backups/snapshots, plus prompt history for
  * sessions with no transcript left) and web (claude.ai data exports), plus the
  * curated memory stores, every version of them: claude-memory (Claude Code auto
- * memory files) and web-memory (claude.ai memory from the exports).
+ * memory files) and web-memory (claude.ai memory from the exports). And, opt-in,
+ * shell/zsh: the commands typed in zsh, with credentials taken out.
  */
 
 import { syncClaude, syncClaudeHistory } from "./sources/claude.js"
 import { syncOpencode } from "./sources/opencode.js"
 import { syncClaudeMemory, syncWebMemory } from "./sources/memory.js"
+import { type ShellPaths, syncShell } from "./sources/shell.js"
 import { syncWeb } from "./sources/web.js"
 import { openIndex, Writer } from "./store.js"
 
@@ -36,6 +38,8 @@ export interface SyncOptions {
   readonly claudeMemory?: boolean
   /** memories/*.json of the webDirs exports as source "web-memory"; default true */
   readonly webMemory?: boolean
+  /** atuin + zsh history as source "shell/zsh"; indexed only after bin/tardigrade-shell turned it on */
+  readonly shell?: ShellPaths
   readonly indexDb: string
   /** opencode agent names (prefix match) whose sessions are skipped, e.g. memory-plugin forks */
   readonly excludeAgentPrefixes: readonly string[]
@@ -73,6 +77,7 @@ export function sync(opts: SyncOptions, budget = Number.POSITIVE_INFINITY): Sync
       if (cc.done && opts.claudeMemory !== false)
         cc.sessions += syncClaudeMemory(idx, w, opts.claudeProjectsDir ?? null, opts.archiveDirs ?? []).sessions
       if (cc.done && opts.webMemory !== false && opts.webDirs?.length) cc.sessions += syncWebMemory(idx, w, opts.webDirs).sessions
+      if (cc.done && opts.shell) cc.sessions += syncShell(idx, w, opts.shell).sessions
       idx
         .query("INSERT INTO meta (key, value) VALUES ('last_sync_ms', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .run(String(t0))

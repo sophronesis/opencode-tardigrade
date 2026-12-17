@@ -17,9 +17,10 @@ export const SCHEMA_VERSION = 4
 /**
  * archive = older Claude Code conversations recovered from backups/snapshots and the prompt history,
  * web = claude.ai conversations from the official data export,
- * claude-memory = every version of Claude Code's auto-memory files, web-memory = claude.ai's memory
+ * claude-memory = every version of Claude Code's auto-memory files, web-memory = claude.ai's memory,
+ * shell/zsh = commands typed in zsh
  */
-export type Source = "opencode" | "claude" | "archive" | "web" | "claude-memory" | "web-memory"
+export type Source = "opencode" | "claude" | "archive" | "web" | "claude-memory" | "web-memory" | "shell/zsh"
 
 export interface Turn {
   /** position in the source: opencode message seq, or byte offset of the transcript line */

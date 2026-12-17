@@ -27,7 +27,7 @@ export const DEFAULT_POLICY: Policy = {
   maxSnippetTokens: 32,
 }
 
-const KINDS = ["text", "reasoning", "tool", "error", "synthetic", "compaction", "summary", "memory"] as const
+const KINDS = ["text", "reasoning", "tool", "error", "synthetic", "compaction", "summary", "memory", "shell"] as const
 
 function clip(text: string, max: number): { text: string; truncated: boolean } {
   return text.length <= max ? { text, truncated: false } : { text: text.slice(0, max), truncated: true }
@@ -265,8 +265,8 @@ const dateFilters = {
   directory: { type: "string", description: "substring of the session's working directory, e.g. a project name" },
   source: {
     type: "string",
-    enum: ["opencode", "claude", "archive", "web", "claude-memory", "web-memory"],
-    description: "opencode, claude (live Claude Code transcripts), archive (older Claude Code conversations from backups; agent 'prompt-history' = only the user's prompts survived), web (claude.ai chats from the data export, directory 'claude.ai'), claude-memory (Claude Code auto-memory files, one session per file, one turn per version, '[deleted]' when removed; agent = memory type) or web-memory (claude.ai's memory, one turn per export that changed it)",
+    enum: ["opencode", "claude", "archive", "web", "claude-memory", "web-memory", "shell/zsh"],
+    description: "opencode, claude (live Claude Code transcripts), archive (older Claude Code conversations from backups; agent 'prompt-history' = only the user's prompts survived), web (claude.ai chats from the data export, directory 'claude.ai'), claude-memory (Claude Code auto-memory files, one session per file, one turn per version, '[deleted]' when removed; agent = memory type), web-memory (claude.ai's memory, one turn per export that changed it) or shell/zsh (commands the user typed in zsh, one session per day, cwd and exit code under the command where known, credentials redacted; needs this filter, they rarely rank next to session text)",
   },
   includeSubagents: { type: "boolean", description: "also include subagent (child) sessions; default false" },
 }
@@ -291,7 +291,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_search",
     description:
-      "Full-text search across the verbatim log of all past opencode, Claude Code and claude.ai sessions (user turns, assistant text, reasoning, tool calls with their full input and output) using SQLite FTS5 MATCH syntax (porter unicode61 tokenizer; quoted phrases, AND, OR, NOT, prefix*; quote terms containing '-', '.', '/' or ':'). Lower scores rank better. Filter by sessionIds, fromDate, toDate, directory, source (opencode|claude|archive|web|claude-memory|web-memory), role (user|assistant|system|tool) or kinds (text|reasoning|tool|error|synthetic|compaction|summary = claude.ai's own conversation summary|memory = a version of a memory file). Then use sessions_read with sessionId and seq to read the surrounding turns.",
+      "Full-text search across the verbatim log of all past opencode, Claude Code and claude.ai sessions (user turns, assistant text, reasoning, tool calls with their full input and output) using SQLite FTS5 MATCH syntax (porter unicode61 tokenizer; quoted phrases, AND, OR, NOT, prefix*; quote terms containing '-', '.', '/' or ':'). Lower scores rank better. Filter by sessionIds, fromDate, toDate, directory, source (opencode|claude|archive|web|claude-memory|web-memory|shell/zsh), role (user|assistant|system|tool) or kinds (text|reasoning|tool|error|synthetic|compaction|summary = claude.ai's own conversation summary|memory = a version of a memory file|shell = a command typed in zsh). Then use sessions_read with sessionId and seq to read the surrounding turns.",
     input: {
       type: "object",
       properties: {
@@ -328,7 +328,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_query",
     description:
-      "Run one read-only SQLite SELECT/WITH over the raw session log index. Tables: sessions(session_id, source, session_index, date, ts, updated_ts, title, directory, agent, parent_id, turn_count, preview) and turns(id, session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content); source is 'opencode', 'claude', 'archive' (older Claude Code conversations from backups, agent 'prompt-history' = user prompts only) 'web' (claude.ai chats from the data export), 'claude-memory' (Claude Code auto-memory files: session per file, turn per version, kind 'memory') or 'web-memory' (claude.ai's memory, turn per changed export); FTS5 table turns_fts(content) with rowid = turns.id. date is local 'YYYY/MM/DD HH:MM', ts is epoch ms. Good for counting, chronological scans, date ranges, LIKE/GLOB, or which tools ran with what input.",
+      "Run one read-only SQLite SELECT/WITH over the raw session log index. Tables: sessions(session_id, source, session_index, date, ts, updated_ts, title, directory, agent, parent_id, turn_count, preview) and turns(id, session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content); source is 'opencode', 'claude', 'archive' (older Claude Code conversations from backups, agent 'prompt-history' = user prompts only) 'web' (claude.ai chats from the data export), 'claude-memory' (Claude Code auto-memory files: session per file, turn per version, kind 'memory') 'web-memory' (claude.ai's memory, turn per changed export) or 'shell/zsh' (commands the user typed, session per day, kind 'shell'); FTS5 table turns_fts(content) with rowid = turns.id. date is local 'YYYY/MM/DD HH:MM', ts is epoch ms. Good for counting, chronological scans, date ranges, LIKE/GLOB, or which tools ran with what input.",
     input: {
       type: "object",
       properties: { sql: { type: "string" } },
