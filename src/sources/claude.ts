@@ -23,7 +23,7 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs"
 import { join } from "node:path"
 import type { Database } from "bun:sqlite"
-import { json, parse, textOf, type Source, type Writer } from "../store.js"
+import { fillMissingModels, json, parse, textOf, type Source, type Writer } from "../store.js"
 
 // read transcripts in pieces; a single api-request-blob line can be many MB
 const CHUNK = 8 * 1024 * 1024
@@ -40,7 +40,7 @@ interface TranscriptFile {
 }
 
 /** every session's largest transcript copy across the roots */
-function listTranscripts(roots: readonly string[]): TranscriptFile[] {
+export function listTranscripts(roots: readonly string[]): TranscriptFile[] {
   const best = new Map<string, TranscriptFile>()
   for (const root of roots) {
     for (const f of listRoot(root)) {
@@ -105,7 +105,7 @@ function collectAgents(dir: string, parentId: string, out: Omit<TranscriptFile, 
 }
 
 /** newline-terminated lines from offset, at most ~maxBytes (always at least one whole line) */
-function readLines(path: string, offset: number, size: number, maxBytes: number): { lines: { pos: number; text: string }[]; end: number } {
+export function readLines(path: string, offset: number, size: number, maxBytes: number): { lines: { pos: number; text: string }[]; end: number } {
   const fd = openSync(path, "r")
   try {
     let want = Math.min(size - offset, Math.max(CHUNK, maxBytes))
@@ -243,27 +243,33 @@ export function syncClaude(
         continue
       }
 
-      // assistant: Claude Code writes one content block per line
+      // assistant: Claude Code writes one content block per line.
+      // message.model is the model that actually served the reply (unlike requestedModel, which is
+      // still claude-* when a router/fallback sent the request to another model); "<synthetic>" is a
+      // local placeholder, not a model, so leave it for neighbor inference.
+      const rawModel = rec.message?.model
+      const model = typeof rawModel === "string" && rawModel && rawModel !== "<synthetic>" ? rawModel : null
       if (!Array.isArray(content)) continue
       for (const b of content) {
         if (!b || typeof b !== "object") continue
         if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
-          open(rec, ts).add({ ...base, role: "assistant", kind: "text", tool: null, content: b.text })
+          open(rec, ts).add({ ...base, role: "assistant", kind: "text", tool: null, model, content: b.text })
         } else if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) {
-          open(rec, ts).add({ ...base, role: "assistant", kind: "reasoning", tool: null, content: b.thinking })
+          open(rec, ts).add({ ...base, role: "assistant", kind: "reasoning", tool: null, model, content: b.thinking })
         } else if (b.type === "tool_use" || b.type === "server_tool_use") {
           const name = typeof b.name === "string" ? b.name : "tool"
-          open(rec, ts).add({ ...base, role: "assistant", kind: "tool", tool: name, callId: b.id ?? null, content: `[${name}] ${json(b.input)}` })
+          open(rec, ts).add({ ...base, role: "assistant", kind: "tool", tool: name, callId: b.id ?? null, model, content: `[${name}] ${json(b.input)}` })
         }
       }
       if (rec.isApiErrorMessage || rec.error) {
-        open(rec, ts).add({ ...base, role: "assistant", kind: "error", tool: null, content: textOf(content) || json(rec.error) })
+        open(rec, ts).add({ ...base, role: "assistant", kind: "error", tool: null, model, content: textOf(content) || json(rec.error) })
       }
     }
 
     if (sess) {
       const s = sess as ReturnType<Writer["session"]>
       s.setTitle(pendingTitle)
+      fillMissingModels(idx, f.sessionId)
       if (s.save()) sessions++
     } else if (pendingTitle) {
       // title-only chunk for a session indexed earlier

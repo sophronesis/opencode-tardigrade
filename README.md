@@ -34,7 +34,14 @@ This plugin:
   `$XDG_DATA_HOME/opencode-tardigrade/index.sqlite`: `sessions`, `turns`
   (one row per user turn / assistant text / reasoning / tool call with full
   input+output / error / subagent result / compaction summary, tagged with
-  `source`) and an FTS5 `porter unicode61` index.
+  `source` and `model`) and an FTS5 `porter unicode61` index.
+  `turns.model` is the model that produced the reply: `provider/id` on opencode
+  (e.g. `zai-coding-plan/glm-5.3-flash`), Claude Code's `message.model` (the
+  serving model, not `requestedModel`, so router fallbacks show up) on
+  `claude`/`archive`. Exact on assistant turns (and opencode tool turns), inferred
+  from the nearest reply in the same session on user/system turns, `NULL` where
+  no log recorded one (`web` exports carry no model name, `prompt-history` prompts
+  whose transcript is gone, memory versions, shell commands).
   No LLM, $0 ingest. The first backfill runs in slices so the server never
   blocks for long (~5s for ~50k turns from both sources)
 - re-syncs right before every tool call (a few ms when incremental)
@@ -116,6 +123,7 @@ are plain JSON Schema.
 ```sh
 bun test                                   # synthetic opencode.db, both content shapes
 bun run src/cli.ts sync
+bun run src/cli.ts backfill-model            # fill turns.model on pre-v5 rows (runs once automatically; --force repeats)
 bun run src/cli.ts search '{"query":"hydrascale \"1.8.0\""}'
 bun run src/cli.ts read '{"sessionId":"ses_...","fromSeq":10,"toSeq":20}'
 bun run src/cli.ts query '{"sql":"select kind, count(*) from turns group by kind"}'

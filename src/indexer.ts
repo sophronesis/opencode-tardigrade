@@ -20,6 +20,7 @@ import { syncOpencode } from "./sources/opencode.js"
 import { syncClaudeMemory, syncWebMemory } from "./sources/memory.js"
 import { type ShellPaths, syncShell } from "./sources/shell.js"
 import { syncWeb } from "./sources/web.js"
+import { backfillModels } from "./model-backfill.js"
 import { openIndex, Writer } from "./store.js"
 
 export { fmtDate } from "./store.js"
@@ -57,6 +58,7 @@ export interface SyncResult {
 export function sync(opts: SyncOptions, budget = Number.POSITIVE_INFINITY): SyncResult {
   const t0 = Date.now()
   const idx = openIndex(opts.indexDb)
+  let result: SyncResult
   try {
     // BEGIN IMMEDIATE: several opencode processes may run this plugin against one index
     idx.exec("BEGIN IMMEDIATE")
@@ -82,7 +84,7 @@ export function sync(opts: SyncOptions, budget = Number.POSITIVE_INFINITY): Sync
         .query("INSERT INTO meta (key, value) VALUES ('last_sync_ms', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .run(String(t0))
       idx.exec("COMMIT")
-      return { sessions: oc.sessions + cc.sessions, turns: w.turns, ms: Date.now() - t0, done: oc.done && cc.done }
+      result = { sessions: oc.sessions + cc.sessions, turns: w.turns, ms: Date.now() - t0, done: oc.done && cc.done }
     } catch (e) {
       idx.exec("ROLLBACK")
       throw e
@@ -90,4 +92,14 @@ export function sync(opts: SyncOptions, budget = Number.POSITIVE_INFINITY): Sync
   } finally {
     idx.close()
   }
+  // one-time backfill of model on rows indexed before schema v5, run once full catch-up is reached
+  // (separate transaction so it never rolls back or holds up incremental sync; self-skips once done)
+  if (result.done) {
+    try {
+      backfillModels(opts)
+    } catch (e) {
+      console.error(`[opencode-tardigrade] model backfill failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+  return result
 }

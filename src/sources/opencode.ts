@@ -9,7 +9,7 @@
 
 import { Database } from "bun:sqlite"
 import { existsSync } from "node:fs"
-import { json, parse, textOf, type Turn, type Writer } from "../store.js"
+import { json, fillMissingModels, parse, textOf, type Turn, type Writer } from "../store.js"
 
 // an unfinished assistant message in a session touched this recently is still streaming
 const STREAMING_GRACE_MS = 10 * 60_000
@@ -49,6 +49,59 @@ function fileNames(files: unknown): string {
   return names.length ? `\n[attached: ${names.join(", ")}]` : ""
 }
 
+/** opencode model ref as "providerID/id" (or bare id when providerID is missing) */
+export function ocModelName(m: any): string | null {
+  if (!m || typeof m !== "object" || typeof m.id !== "string" || !m.id) return null
+  return typeof m.providerID === "string" && m.providerID ? `${m.providerID}/${m.id}` : m.id
+}
+
+/**
+ * Last-resort fill for opencode turns still without a model after neighbor fill
+ * (a session whose assistant turns never recorded a model): opencode's
+ * model-switched history, else session_v2.model (exact only when never switched).
+ */
+export function fillFromOpencodeSelection(idx: Database, src: Database, sessionId: string): number {
+  const nullTurns = idx
+    .query("SELECT id, ts FROM turns WHERE session_id = ? AND model IS NULL ORDER BY seq")
+    .all(sessionId) as { id: number; ts: number }[]
+  if (!nullTurns.length) return 0
+  const events = (
+    src
+      .query("SELECT time_created, data FROM session_message WHERE session_id = ? AND type = 'model-switched' ORDER BY seq")
+      .all(sessionId) as { time_created: number; data: string }[]
+  )
+    .map((r) => {
+      const d = parse(r.data) ?? {}
+      return { ts: typeof d.time?.created === "number" ? d.time.created : r.time_created, model: ocModelName(d.model), prev: ocModelName(d.previous) }
+    })
+    .filter((e) => e.model !== null)
+  let fallback: string | null = null
+  if (!events.length) {
+    try {
+      const row = src.query("SELECT * FROM session_v2 WHERE id = ?").get(sessionId) as { model?: unknown } | null
+      fallback = typeof row?.model === "string" ? ocModelName(parse(row.model)) : null
+    } catch {}
+  }
+  const upd = idx.query("UPDATE turns SET model = ? WHERE id = ? AND model IS NULL")
+  let n = 0
+  for (const t of nullTurns) {
+    let m: string | null = fallback
+    if (events.length) {
+      m = null
+      for (const e of events) {
+        if (e.ts <= t.ts) m = e.model
+        else break
+      }
+      if (!m) m = events[0]!.prev
+    }
+    if (m) {
+      upd.run(m, t.id)
+      n++
+    }
+  }
+  return n
+}
+
 /** session_message row (+ its parts) -> turn items; null while the message is still streaming */
 function messageItems(type: string, data: any, parts: () => { data: string }[], maybeStreaming: boolean): Item[] | null {
   const out: Item[] = []
@@ -65,11 +118,11 @@ function messageItems(type: string, data: any, parts: () => { data: string }[], 
       if (items.length === 0) items = parts().map((p) => parse(p.data)).filter(Boolean)
       for (const item of items) {
         const t = assistantItem(item)
-        if (t) out.push(t)
+        if (t) out.push({ ...t, model: ocModelName(data.model) })
       }
       if (data.error) {
         const e = data.error
-        out.push({ role: "assistant", kind: "error", tool: null, content: typeof e === "string" ? e : (e.message ?? json(e)) })
+        out.push({ role: "assistant", kind: "error", tool: null, model: ocModelName(data.model), content: typeof e === "string" ? e : (e.message ?? json(e)) })
       }
       break
     }
@@ -149,6 +202,7 @@ export function syncOpencode(
         title: s.title, directory: s.directory, agent: s.agent, parentId: s.parent_id,
       })
       let newWm = wm
+      let advanced = false
       for (const m of msgs) {
         if (used++ >= budget) {
           done = false
@@ -160,8 +214,13 @@ export function syncOpencode(
         const ts = data.time?.created ?? m.time_created
         for (const it of items) sess.add({ ...it, pos: m.seq, msgId: m.id, ts })
         newWm = m.seq
+        advanced = true
       }
-      if (newWm === wm) continue
+      if (newWm === wm && !advanced) continue
+      // user/compaction turns indexed in this slice get their model once the assistant reply lands;
+      // fill right away from models already known in this session (and selection history if none yet)
+      fillMissingModels(idx, s.id)
+      fillFromOpencodeSelection(idx, src, s.id)
       sess.save()
       setWm.run(s.id, newWm)
       sessions++

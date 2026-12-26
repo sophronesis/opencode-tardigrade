@@ -3,11 +3,13 @@
  * Manual driver: bun run src/cli.ts <sync|list|search|read|query> [json-input]
  *   bun run src/cli.ts search '{"query":"\"hydrascale\" AND dns"}'
  * Shell history:  bun run src/cli.ts shell [--dry-run|--off]   (bin/tardigrade-shell)
+ * Model backfill: bun run src/cli.ts backfill-model [--force]
  * Env: TARDIGRADE_SOURCE_DB, TARDIGRADE_INDEX_DB, TARDIGRADE_CLAUDE_DIR,
  * TARDIGRADE_ARCHIVE_DIRS / TARDIGRADE_WEB_DIRS (colon-separated), TARDIGRADE_CLAUDE_HISTORY override the default paths;
  * TARDIGRADE_CLAUDE_MEMORY=0 / TARDIGRADE_WEB_MEMORY=0 leave the memory sources out.
  */
 import { optsFromEnv } from "./env.js"
+import { backfillModels } from "./model-backfill.js"
 import { sync } from "./indexer.js"
 import { enableShell, programNames, readShellHistory, SHELL } from "./sources/shell.js"
 import { openIndex, Writer } from "./store.js"
@@ -48,10 +50,12 @@ if (cmd === "sync") {
       console.log(`indexed as source ${SHELL} in ${indexDb}; every sync keeps it current from now on (--off removes it)`)
     }
   }
+} else if (cmd === "backfill-model") {
+  console.log(JSON.stringify(backfillModels(opts, arg === "--force"), null, 2))
 } else {
   const spec = TOOL_SPECS.find((t) => t.name === `sessions_${cmd}`)
   if (!spec) {
-    console.error("usage: cli.ts <sync|list|search|read|query> [json-input] | shell [--dry-run|--off]")
+    console.error("usage: cli.ts <sync|list|search|read|query> [json-input] | shell [--dry-run|--off] | backfill-model [--force]")
     process.exit(2)
   }
   while (!sync(opts).done) {}

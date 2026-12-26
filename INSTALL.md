@@ -112,6 +112,7 @@ the exports). Both on by default; disable with the options above or
 
 ```sh
 bun run src/cli.ts sync
+bun run src/cli.ts backfill-model            # fill turns.model on pre-v5 rows (--force repeats)
 bun run src/cli.ts search '{"query":"hydrascale \"1.8.0\""}'
 bun run src/cli.ts read '{"sessionId":"ses_...","fromSeq":10,"toSeq":20}'
 bun run src/cli.ts query '{"sql":"select kind, count(*) from turns group by kind"}'

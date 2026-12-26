@@ -154,7 +154,7 @@ export function sessionsSearch(indexDb: string, policy: Policy, input: any) {
       }
     }
     const rows = run(
-        `SELECT t.session_id, t.source, t.session_index, t.date, t.seq, t.role, t.kind, t.tool, s.title,
+        `SELECT t.session_id, t.source, t.session_index, t.date, t.seq, t.role, t.kind, t.tool, t.model, s.title,
                 bm25(turns_fts) AS score,
                 snippet(turns_fts, 0, '[', ']', '...', ${policy.maxSnippetTokens}) AS snippet
          FROM turns_fts
@@ -179,6 +179,7 @@ export function sessionsSearch(indexDb: string, policy: Policy, input: any) {
         role: r.role,
         kind: r.kind,
         ...(r.tool ? { tool: r.tool } : {}),
+        ...(r.model ? { model: r.model } : {}),
         score: Number.isFinite(r.score) ? Math.round(r.score * 100) / 100 : 0,
         snippet: c.text,
         ...(c.truncated ? { truncated: true } : {}),
@@ -221,7 +222,7 @@ export function sessionsRead(indexDb: string, policy: Policy, input: any) {
     const kindClause = kinds ? `AND kind IN (${kinds.map(() => "?").join(", ")})` : ""
     const rows = db
       .query(
-        `SELECT seq, date, role, kind, tool, content FROM turns
+        `SELECT seq, date, role, kind, tool, model, content FROM turns
          WHERE session_id = ? AND seq >= ? AND seq <= ? ${kindClause}
          ORDER BY seq LIMIT ?`,
       )
@@ -237,6 +238,7 @@ export function sessionsRead(indexDb: string, policy: Policy, input: any) {
         role: r.role,
         kind: r.kind,
         ...(r.tool ? { tool: r.tool } : {}),
+        ...(r.model ? { model: r.model } : {}),
         content: c.text,
         ...(c.truncated ? { truncated: true } : {}),
       }
@@ -310,7 +312,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_read",
     description:
-      "Read verbatim turns of one past session from the raw session log. fromSeq/toSeq are 0-based turn indices (inclusive) - read a window around a search hit, e.g. seq-5..seq+10. kinds filters turn kinds (e.g. ['text'] to skip tool noise).",
+      "Read verbatim turns of one past session from the raw session log (each turn includes model when known). fromSeq/toSeq are 0-based turn indices (inclusive) - read a window around a search hit, e.g. seq-5..seq+10. kinds filters turn kinds (e.g. ['text'] to skip tool noise).",
     input: {
       type: "object",
       properties: {
@@ -328,7 +330,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_query",
     description:
-      "Run one read-only SQLite SELECT/WITH over the raw session log index. Tables: sessions(session_id, source, session_index, date, ts, updated_ts, title, directory, agent, parent_id, turn_count, preview) and turns(id, session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content); source is 'opencode', 'claude', 'archive' (older Claude Code conversations from backups, agent 'prompt-history' = user prompts only) 'web' (claude.ai chats from the data export), 'claude-memory' (Claude Code auto-memory files: session per file, turn per version, kind 'memory') 'web-memory' (claude.ai's memory, turn per changed export) or 'shell/zsh' (commands the user typed, session per day, kind 'shell'); FTS5 table turns_fts(content) with rowid = turns.id. date is local 'YYYY/MM/DD HH:MM', ts is epoch ms. Good for counting, chronological scans, date ranges, LIKE/GLOB, or which tools ran with what input.",
+      "Run one read-only SQLite SELECT/WITH over the raw session log index. Tables: sessions(session_id, source, session_index, date, ts, updated_ts, title, directory, agent, parent_id, turn_count, preview) and turns(id, session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content, model); turns.model is the model that answered (opencode 'provider/id' e.g. 'zai-coding-plan/glm-5.3-flash', Claude Code model id on claude/archive; exact on assistant turns, inferred from the nearest reply in the session on user/system turns, NULL where no log has it: web, prompt-history-only archive, memories, shell); source is 'opencode', 'claude', 'archive' (older Claude Code conversations from backups, agent 'prompt-history' = user prompts only) 'web' (claude.ai chats from the data export), 'claude-memory' (Claude Code auto-memory files: session per file, turn per version, kind 'memory') 'web-memory' (claude.ai's memory, turn per changed export) or 'shell/zsh' (commands the user typed, session per day, kind 'shell'); FTS5 table turns_fts(content) with rowid = turns.id. date is local 'YYYY/MM/DD HH:MM', ts is epoch ms. Good for counting, chronological scans, date ranges, model usage (WHERE model = ...), LIKE/GLOB, or which tools ran with what input.",
     input: {
       type: "object",
       properties: { sql: { type: "string" } },

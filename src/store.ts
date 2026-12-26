@@ -12,7 +12,8 @@ import { dirname } from "node:path"
 // v1 (opencode only) is dropped and rebuilt; that loses nothing because opencode.db still has it all.
 // From v2 on the index holds Claude Code transcripts that may be gone from disk: migrate, never drop.
 // v3: file_watermarks keyed by session (copies of one transcript share it), history_sessions.
-export const SCHEMA_VERSION = 4
+// v5: turns.model (opencode providerID/id, Claude Code message.model; inferred on non-assistant turns).
+export const SCHEMA_VERSION = 5
 
 /**
  * archive = older Claude Code conversations recovered from backups/snapshots and the prompt history,
@@ -32,6 +33,8 @@ export interface Turn {
   readonly tool: string | null
   readonly callId?: string | null
   readonly content: string
+  /** exact on assistant turns, inferred from neighbor replies on user/system turns, null when unknown */
+  readonly model?: string | null
 }
 
 export interface SessionMeta {
@@ -122,6 +125,13 @@ export function openIndex(path: string): Database {
       DELETE FROM meta WHERE key LIKE 'web_file:%/memories/%';
     `)
   }
+  // check the column itself rather than only `version`: an older plugin process still running in memory
+  // writes its own schema_version back into meta, and re-adding an existing column would throw
+  const hasModelCol =
+    hasTurns && (db.query("PRAGMA table_info(turns)").all() as { name: string }[]).some((c) => c.name === "model")
+  if (hasTurns && version >= 2 && !hasModelCol) {
+    db.exec("ALTER TABLE turns ADD COLUMN model TEXT")
+  }
   db.exec(`
     CREATE TABLE IF NOT EXISTS watermarks (
       session_id TEXT PRIMARY KEY,
@@ -164,10 +174,12 @@ export function openIndex(path: string): Database {
       tool TEXT,
       call_id TEXT,
       content TEXT NOT NULL,
+      model TEXT,
       UNIQUE(session_id, seq)
     );
     CREATE INDEX IF NOT EXISTS turns_ts_idx ON turns(ts);
     CREATE INDEX IF NOT EXISTS turns_call_idx ON turns(session_id, call_id) WHERE call_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS turns_model_idx ON turns(model) WHERE model IS NOT NULL;
     CREATE INDEX IF NOT EXISTS sessions_ts_idx ON sessions(ts);
     CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
       content,
@@ -217,8 +229,8 @@ export class Writer {
           updated_ts = excluded.updated_ts, title = excluded.title, agent = excluded.agent,
           turn_count = excluded.turn_count, preview = excluded.preview`),
       insTurn: db.query(`
-        INSERT OR IGNORE INTO turns (session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+        INSERT OR IGNORE INTO turns (session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content, model)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
       insFts: db.query("INSERT INTO turns_fts (rowid, content) VALUES (?, ?)"),
       delFts: db.query("INSERT INTO turns_fts (turns_fts, rowid, content) VALUES ('delete', ?, ?)"),
       findCall: db.query("SELECT id, content FROM turns WHERE session_id = ? AND call_id = ? ORDER BY id DESC LIMIT 1"),
@@ -258,7 +270,7 @@ export class Writer {
       add(t: Turn) {
         const res = w.q.insTurn.run(
           meta.id, meta.source, sessionIndex, turnCount, t.pos, t.msgId, t.ts, fmtDate(t.ts),
-          t.role, t.kind, t.tool, t.callId ?? null, t.content,
+          t.role, t.kind, t.tool, t.callId ?? null, t.content, t.model ?? null,
         )
         if (res.changes > 0) {
           w.q.insFts.run(Number(res.lastInsertRowid), t.content)
@@ -296,4 +308,51 @@ export class Writer {
     this.q.delTurns.run(id)
     this.q.delSess.run(id)
   }
+}
+
+const fillStmts = new WeakMap<
+  Database,
+  { sel: ReturnType<Database["query"]>; upd: ReturnType<Database["query"]> }
+>()
+
+/**
+ * Fill model IS NULL turns of one session from its neighboring assistant turns:
+ * the nearest model after them (the reply that answered that prompt), else the
+ * nearest model before them (unanswered trailing prompt). Never overwrites a model
+ * that is already set, so exact source values always win over inferred ones.
+ * Call inside a transaction.
+ */
+export function fillMissingModels(db: Database, sessionId: string): number {
+  let s = fillStmts.get(db)
+  if (!s) {
+    s = {
+      sel: db.query("SELECT id, model FROM turns WHERE session_id = ? ORDER BY seq"),
+      upd: db.query("UPDATE turns SET model = ? WHERE id = ? AND model IS NULL"),
+    }
+    fillStmts.set(db, s)
+  }
+  const rows = s.sel.all(sessionId) as { id: number; model: string | null }[]
+  if (rows.length === 0 || rows.every((r) => r.model !== null)) return 0
+  const next: (string | null)[] = new Array(rows.length).fill(null)
+  let last: string | null = null
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i]!.model !== null) last = rows[i]!.model
+    next[i] = last
+  }
+  let prev: string | null = null
+  let filled = 0
+  for (let i = 0; i < rows.length; i++) {
+    const m = rows[i]!.model
+    if (m !== null) {
+      prev = m
+      continue
+    }
+    const v = next[i] ?? prev
+    if (v !== null) {
+      s.upd.run(v, rows[i]!.id)
+      prev = v
+      filled++
+    }
+  }
+  return filled
 }
