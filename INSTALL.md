@@ -48,9 +48,10 @@ actually have the tools.
 claude mcp add --scope user tardigrade -- /path/to/opencode-tardigrade/bin/tardigrade-mcp
 ```
 
-`bin/tardigrade-mcp` runs `src/mcp.ts` with bun from PATH, falling back to
-`nix shell nixpkgs#bun` (NixOS: nothing else to install - the plugin uses
-opencode's own Bun; the MCP server needs a bun on PATH or the nix fallback).
+`bin/tardigrade-mcp` runs `src/mcp.ts` with bun from PATH, falling back to a
+nixpkgs bun it keeps next to the index (NixOS: nothing else to install - the
+plugin uses opencode's own Bun; the MCP server needs a bun on PATH or nix).
+Only the first start may need the network, see `bin/with-bun`.
 Paths come from the `TARDIGRADE_*` env vars (same names as the CLI below).
 Syncs run under `BEGIN IMMEDIATE`, so any number of MCP servers and opencode
 plugin instances can share one index.

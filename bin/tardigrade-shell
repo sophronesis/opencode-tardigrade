@@ -5,7 +5,4 @@
 #   tardigrade-shell             import
 #   tardigrade-shell --off       remove it from the index again
 here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
-if command -v bun >/dev/null 2>&1; then
-  exec bun "$here/src/cli.ts" shell "$@"
-fi
-exec nix shell nixpkgs#bun --command bun "$here/src/cli.ts" shell "$@"
+exec "$here/bin/with-bun" "$here/src/cli.ts" shell "$@"

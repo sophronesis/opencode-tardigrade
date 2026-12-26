@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runs bun for the launchers next to this file, without needing the network:
+# bun from PATH, else a nixpkgs bun kept next to the index. That link is a nix gc
+# root, so only the very first run may download anything. Delete it to update bun.
+# Nothing may print to stdout here: for tardigrade-mcp it is the JSON-RPC channel.
+if command -v bun >/dev/null 2>&1; then
+  exec bun "$@"
+fi
+link="${XDG_DATA_HOME:-$HOME/.local/share}/opencode-tardigrade/bun"
+if [ ! -x "$link/bin/bun" ]; then
+  # first without the global flake registry: when DNS is dead nix retries that
+  # download for ~50s, and Claude Code gives an MCP server 30s to start. NixOS
+  # has nixpkgs pinned in the system registry; elsewhere the second try finds it
+  nix build --option flake-registry "" nixpkgs#bun --out-link "$link" >&2 ||
+    nix build nixpkgs#bun --out-link "$link" >&2
+fi
+exec "$link/bin/bun" "$@"

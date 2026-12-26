@@ -67,8 +67,9 @@ Code or any other MCP client can search the same log:
 claude mcp add --scope user tardigrade -- /path/to/opencode-tardigrade/bin/tardigrade-mcp
 ```
 
-`bin/tardigrade-mcp` runs `src/mcp.ts` with bun from PATH (falling back to
-`nix shell nixpkgs#bun`); paths come from the `TARDIGRADE_*` env vars
+`bin/tardigrade-mcp` runs `src/mcp.ts` with bun from PATH (falling back to a
+nixpkgs bun kept next to the index, so it also starts offline); paths come
+from the `TARDIGRADE_*` env vars
 ([`src/env.ts`](src/env.ts)). Every tool call syncs first, like the plugin,
 and sync runs under `BEGIN IMMEDIATE` - any number of MCP servers and
 opencode plugin instances can share one index safely.
