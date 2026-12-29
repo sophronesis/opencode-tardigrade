@@ -95,8 +95,9 @@ export function openIndex(path: string): Database {
   try {
     chmodSync(path, 0o600)
   } catch {}
-  db.exec("PRAGMA journal_mode = WAL")
+  // first, or everything before it fails at once when another process has the index locked
   db.exec("PRAGMA busy_timeout = 10000")
+  db.exec("PRAGMA journal_mode = WAL")
   db.exec("PRAGMA synchronous = NORMAL")
   db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
   const version = Number((db.query("SELECT value FROM meta WHERE key = 'schema_version'").get() as any)?.value ?? 0)
