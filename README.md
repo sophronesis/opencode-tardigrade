@@ -57,6 +57,32 @@ transcript). Subagent sessions (opencode child sessions, Claude Code
 `<session>/subagents/agent-*.jsonl`) are indexed as children and hidden unless
 `includeSubagents` is set.
 
+## The calling session is left out
+
+The session that calls a tool is in the log too, and its own turns would come back
+as the best hits for whatever it is working on: text the model already has in its
+context, paid for twice. So every tool leaves out the caller's turns from its last
+compaction on (all of them if it was never compacted). What was compacted away is no
+longer in the context, so it stays searchable.
+
+- `sessions_search` drops those hits and only counts them: `skippedOwn: {sessionId, fromSeq, hits}`
+- `sessions_list` hides the caller's session while all of it is still in its context
+- `sessions_read` of the caller's own session stops at `skippedOwn.fromSeq`
+- `sessions_query`: `turns` and `sessions` are temp views without those rows, on that one
+  read-only connection; `main.turns` / `main.sessions` hold everything (`turns_fts` on its own is not filtered)
+- `includeCurrentSession: true` on any tool turns it off for that call
+
+Who is calling ([`src/caller.ts`](src/caller.ts)):
+
+- opencode plugin: the session id each tool call carries (`context.sessionID`)
+- MCP server and CLI: the nearest Claude Code or opencode process above them. Claude Code keeps
+  `~/.claude/sessions/<pid>.json` with the session the process runs (read on every call,
+  checked against the process start time so a reused pid can't match), else the
+  `CLAUDE_CODE_SESSION_ID` it exports; opencode's shell tool exports `OPENCODE_SESSION_ID`.
+  Claude Code subagents call through their parent's server, so for them the parent session is the caller
+- `TARDIGRADE_SESSION_ID=<id>` overrides that, `TARDIGRADE_SESSION_ID=` (empty) turns it off;
+  the CLI also takes `--session <id>` and `--no-session`
+
 ## MCP mode (Claude Code)
 
 The same four tools over the same index are also exposed as a stdio MCP
@@ -128,12 +154,13 @@ bun run src/cli.ts backfill-model            # fill turns.model on pre-v5 rows (
 bun run src/cli.ts search '{"query":"hydrascale \"1.8.0\""}'
 bun run src/cli.ts read '{"sessionId":"ses_...","fromSeq":10,"toSeq":20}'
 bun run src/cli.ts query '{"sql":"select kind, count(*) from turns group by kind"}'
+bun run src/cli.ts search --no-session '{"query":"..."}'   # keep the calling session's own turns in
 ```
 
 `TARDIGRADE_SOURCE_DB` / `TARDIGRADE_CLAUDE_DIR` / `TARDIGRADE_ARCHIVE_DIRS` and
 `TARDIGRADE_WEB_DIRS` (colon-separated) / `TARDIGRADE_CLAUDE_MEMORY=0` / `TARDIGRADE_WEB_MEMORY=0` / `TARDIGRADE_CLAUDE_HISTORY` / `TARDIGRADE_INDEX_DB` /
 `TARDIGRADE_ATUIN_DB` / `TARDIGRADE_FULL_HISTORY` / `TARDIGRADE_ZSH_HISTORY` override
-the paths for the CLI.
+the paths for the CLI. `TARDIGRADE_SESSION_ID` sets the calling session (empty: none).
 
 ## Notes
 

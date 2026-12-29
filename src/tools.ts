@@ -5,6 +5,7 @@
  */
 
 import { Database } from "bun:sqlite"
+import { type Caller, NO_CALLER } from "./caller.js"
 
 export interface Policy {
   readonly maxListResults: number
@@ -33,15 +34,31 @@ function clip(text: string, max: number): { text: string; truncated: boolean } {
   return text.length <= max ? { text, truncated: false } : { text: text.slice(0, max), truncated: true }
 }
 
-function withDb<T>(path: string, fn: (db: Database) => T): T {
+function withDb<T>(path: string, fn: (db: Database) => T, prepare?: (db: Database) => void): T {
   const db = new Database(path, { readonly: true })
   try {
     db.exec("PRAGMA busy_timeout = 5000")
+    // temp views (sessions_query) have to exist before the connection turns query-only
+    prepare?.(db)
     db.exec("PRAGMA query_only = 1")
     return fn(db)
   } finally {
     db.close()
   }
+}
+
+/** the calling session's turns that are still in its context: from its last compaction on, all of them without one */
+interface Own {
+  readonly sessionId: string
+  readonly fromSeq: number
+}
+
+function ownLive(db: Database, caller: Caller, input: any): Own | null {
+  if (!caller.sessionId || input.includeCurrentSession === true) return null
+  const r = db
+    .query("SELECT MAX(seq) AS seq FROM turns WHERE session_id = ? AND kind = 'compaction'")
+    .get(caller.sessionId) as { seq: number | null } | null
+  return { sessionId: caller.sessionId, fromSeq: r?.seq ?? 0 }
 }
 
 function int(v: unknown, name: string, min: number): number | undefined {
@@ -81,11 +98,23 @@ function sessionWhere(input: any, p: string, where: string[], params: (string | 
   if (input.includeSubagents !== true) where.push("s.parent_id IS NULL")
 }
 
-export function sessionsList(indexDb: string, policy: Policy, input: any) {
+export function sessionsList(indexDb: string, policy: Policy, input: any, caller: Caller = NO_CALLER) {
   return withDb(indexDb, (db) => {
     const where: string[] = []
     const params: (string | number)[] = []
     sessionWhere(input, "s.", where, params)
+    // the calling session while all of it is still in its context: nothing in there to find
+    const own = ownLive(db, caller, input)
+    let skipped = 0
+    if (own && own.fromSeq === 0) {
+      skipped = (
+        db.query(`SELECT COUNT(*) AS n FROM sessions s WHERE ${[...where, "s.session_id = ?"].join(" AND ")}`).get(...params, own.sessionId) as {
+          n: number
+        }
+      ).n
+      where.push("s.session_id != ?")
+      params.push(own.sessionId)
+    }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : ""
     const total = (db.query(`SELECT COUNT(*) AS n FROM sessions s ${clause}`).get(...params) as { n: number }).n
     const cursor = int(input.cursor, "cursor", 0) ?? 0
@@ -103,11 +132,12 @@ export function sessionsList(indexDb: string, policy: Policy, input: any) {
       totalSessions: total,
       sessions: rows,
       nextCursor: cursor + rows.length < total ? cursor + rows.length : null,
+      ...(skipped && own ? { skippedOwn: { sessionId: own.sessionId } } : {}),
     }
   })
 }
 
-export function sessionsSearch(indexDb: string, policy: Policy, input: any) {
+export function sessionsSearch(indexDb: string, policy: Policy, input: any, caller: Caller = NO_CALLER) {
   const query = str(input.query, "query")
   if (!query) throw new Error("query is required")
   if (query.length > policy.maxQueryChars) throw new Error(`query exceeds maxQueryChars ${policy.maxQueryChars}`)
@@ -132,17 +162,25 @@ export function sessionsSearch(indexDb: string, policy: Policy, input: any) {
       }
     }
     const limit = Math.min(int(input.limit, "limit", 1) ?? policy.maxSearchResults, policy.maxSearchResults)
+    // the calling session's turns since its last compaction are in its context already: left out, only counted
+    const own = ownLive(db, caller, input)
+    const ownClause = "t.session_id = ? AND t.seq >= ?"
+    const ownParams = own ? [own.sessionId, own.fromSeq] : []
+    const from = `FROM turns_fts
+         JOIN turns t ON t.id = turns_fts.rowid
+         JOIN sessions s ON s.session_id = t.session_id
+         WHERE ${where.join(" AND ")}`
     let rewrittenQuery: string | undefined
-    const run = (sql: string) => {
+    const run = (sql: string, extra: (string | number)[]) => {
       try {
-        return db.query(sql).all(...params, limit + 1) as any[]
+        return db.query(sql).all(...params, ...extra) as any[]
       } catch (e) {
         // models keep sending bare `flake.nix` / `accept-dns`: retry once with every bare term quoted
         const quoted = quoteBareTerms(query)
         if (quoted !== query) {
           try {
             params[0] = quoted
-            const rows = db.query(sql).all(...params, limit + 1) as any[]
+            const rows = db.query(sql).all(...params, ...extra) as any[]
             rewrittenQuery = quoted
             return rows
           } catch {}
@@ -154,15 +192,13 @@ export function sessionsSearch(indexDb: string, policy: Policy, input: any) {
       }
     }
     const rows = run(
-        `SELECT t.session_id, t.source, t.session_index, t.date, t.seq, t.role, t.kind, t.tool, t.model, s.title,
+      `SELECT t.session_id, t.source, t.session_index, t.date, t.seq, t.role, t.kind, t.tool, t.model, s.title,
                 bm25(turns_fts) AS score,
                 snippet(turns_fts, 0, '[', ']', '...', ${policy.maxSnippetTokens}) AS snippet
-         FROM turns_fts
-         JOIN turns t ON t.id = turns_fts.rowid
-         JOIN sessions s ON s.session_id = t.session_id
-         WHERE ${where.join(" AND ")}
+         ${from}${own ? ` AND NOT (${ownClause})` : ""}
          ORDER BY score
          LIMIT ?`,
+      [...ownParams, limit + 1],
     )
     const more = rows.length > limit
     let budget = policy.maxRecordChars
@@ -185,7 +221,14 @@ export function sessionsSearch(indexDb: string, policy: Policy, input: any) {
         ...(c.truncated ? { truncated: true } : {}),
       }
     })
-    return { ...(rewrittenQuery ? { rewrittenQuery } : {}), hits, more }
+    // params[0] is the query that worked, rewritten or not
+    const skipped = own ? (db.query(`SELECT COUNT(*) AS n ${from} AND ${ownClause}`).get(...params, ...ownParams) as { n: number }).n : 0
+    return {
+      ...(rewrittenQuery ? { rewrittenQuery } : {}),
+      hits,
+      more,
+      ...(skipped && own ? { skippedOwn: { sessionId: own.sessionId, fromSeq: own.fromSeq, hits: skipped } } : {}),
+    }
   })
 }
 
@@ -203,7 +246,7 @@ export function quoteBareTerms(q: string): string {
     .join(" ")
 }
 
-export function sessionsRead(indexDb: string, policy: Policy, input: any) {
+export function sessionsRead(indexDb: string, policy: Policy, input: any, caller: Caller = NO_CALLER) {
   const sessionId = str(input.sessionId, "sessionId")
   if (!sessionId) throw new Error("sessionId is required")
   return withDb(indexDb, (db) => {
@@ -217,6 +260,9 @@ export function sessionsRead(indexDb: string, policy: Policy, input: any) {
     if (!meta) throw new Error(`unknown sessionId: ${sessionId} (use sessions_list or sessions_search to find ids)`)
     const fromSeq = int(input.fromSeq, "fromSeq", 0) ?? 0
     const toSeq = int(input.toSeq, "toSeq", 0) ?? meta.turnCount
+    // reading itself: the turns since its last compaction are in the caller's context already
+    const own = sessionId === caller.sessionId ? ownLive(db, caller, input) : null
+    const upTo = own ? Math.min(toSeq, own.fromSeq - 1) : toSeq
     const limit = Math.min(int(input.limit, "limit", 1) ?? policy.maxReadTurns, policy.maxReadTurns)
     const kinds = Array.isArray(input.kinds) && input.kinds.length > 0 ? input.kinds.map(String) : null
     const kindClause = kinds ? `AND kind IN (${kinds.map(() => "?").join(", ")})` : ""
@@ -226,7 +272,7 @@ export function sessionsRead(indexDb: string, policy: Policy, input: any) {
          WHERE session_id = ? AND seq >= ? AND seq <= ? ${kindClause}
          ORDER BY seq LIMIT ?`,
       )
-      .all(sessionId, fromSeq, toSeq, ...(kinds ?? []), limit + 1) as any[]
+      .all(sessionId, fromSeq, upTo, ...(kinds ?? []), limit + 1) as any[]
     const more = rows.length > limit
     let budget = policy.maxRecordChars
     const turns = rows.slice(0, limit).map((r) => {
@@ -243,22 +289,45 @@ export function sessionsRead(indexDb: string, policy: Policy, input: any) {
         ...(c.truncated ? { truncated: true } : {}),
       }
     })
-    return { ...meta, turns, more }
+    return {
+      ...meta,
+      turns,
+      more,
+      ...(own && toSeq >= own.fromSeq ? { skippedOwn: { fromSeq: own.fromSeq } } : {}),
+    }
   })
 }
 
-export function sessionsQuery(indexDb: string, policy: Policy, input: any) {
+export function sessionsQuery(indexDb: string, policy: Policy, input: any, caller: Caller = NO_CALLER) {
   const sql = (str(input.sql, "sql") ?? "").trim()
   if (!sql) throw new Error("sql is required")
   if (sql.length > policy.maxQueryChars) throw new Error(`sql exceeds maxQueryChars ${policy.maxQueryChars}`)
   if (!/^(SELECT|WITH)\b/i.test(sql)) throw new Error("only read-only SELECT or WITH queries are allowed")
-  return withDb(indexDb, (db) => {
-    const all = db.query(sql).all() as Record<string, unknown>[]
-    const rows = all.slice(0, policy.maxSqlRows)
-    const columns = rows.length > 0 ? Object.keys(rows[0]!) : []
-    const c = clip(JSON.stringify({ columns, rows }), policy.maxRecordChars)
-    return { text: c.text, truncated: c.truncated, moreRows: all.length > policy.maxSqlRows }
-  })
+  let own: Own | null = null
+  return withDb(
+    indexDb,
+    (db) => {
+      const all = db.query(sql).all() as Record<string, unknown>[]
+      const rows = all.slice(0, policy.maxSqlRows)
+      const columns = rows.length > 0 ? Object.keys(rows[0]!) : []
+      const c = clip(JSON.stringify({ columns, rows }), policy.maxRecordChars)
+      return {
+        text: c.text,
+        truncated: c.truncated,
+        moreRows: all.length > policy.maxSqlRows,
+        ...(own ? { skippedOwn: { sessionId: own.sessionId, fromSeq: own.fromSeq } } : {}),
+      }
+    },
+    (db) => {
+      // the caller's turns since its last compaction (all of them without one) are in its context already.
+      // temp views win over main tables for unqualified names, on this connection only; main.turns has everything
+      own = ownLive(db, caller, input)
+      if (!own) return
+      const id = `'${own.sessionId.replace(/'/g, "''")}'`
+      db.exec(`CREATE TEMP VIEW turns AS SELECT * FROM main.turns WHERE NOT (session_id = ${id} AND seq >= ${Math.trunc(own.fromSeq)})`)
+      if (own.fromSeq === 0) db.exec(`CREATE TEMP VIEW sessions AS SELECT * FROM main.sessions WHERE session_id != ${id}`)
+    },
+  )
 }
 
 const dateFilters = {
@@ -273,15 +342,23 @@ const dateFilters = {
   includeSubagents: { type: "boolean", description: "also include subagent (child) sessions; default false" },
 }
 
+const includeCurrent = {
+  includeCurrentSession: {
+    type: "boolean",
+    description: "default false: the turns of your own session that are still in your context (since its last compaction) are left out",
+  },
+}
+
 export const TOOL_SPECS = [
   {
     name: "sessions_list",
     description:
-      "List past opencode, Claude Code and claude.ai sessions and memories (all projects) from the raw session log, newest first, with sessionId, source, date, title, directory, turnCount and a first-user-turn preview. Filter by fromDate/toDate/directory/source, paginate with cursor and limit, order 'asc' for chronological.",
+      "List past opencode, Claude Code and claude.ai sessions and memories (all projects) from the raw session log, newest first, with sessionId, source, date, title, directory, turnCount and a first-user-turn preview. Filter by fromDate/toDate/directory/source, paginate with cursor and limit, order 'asc' for chronological. Your own session is left out while all of it is still in your context.",
     input: {
       type: "object",
       properties: {
         ...dateFilters,
+        ...includeCurrent,
         order: { type: "string", enum: ["desc", "asc"] },
         cursor: { type: "integer", minimum: 0 },
         limit: { type: "integer", minimum: 1 },
@@ -293,7 +370,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_search",
     description:
-      "Full-text search across the verbatim log of all past opencode, Claude Code and claude.ai sessions (user turns, assistant text, reasoning, tool calls with their full input and output) using SQLite FTS5 MATCH syntax (porter unicode61 tokenizer; quoted phrases, AND, OR, NOT, prefix*; quote terms containing '-', '.', '/' or ':'). Lower scores rank better. Filter by sessionIds, fromDate, toDate, directory, source (opencode|claude|archive|web|claude-memory|web-memory|shell/zsh), role (user|assistant|system|tool) or kinds (text|reasoning|tool|error|synthetic|compaction|summary = claude.ai's own conversation summary|memory = a version of a memory file|shell = a command typed in zsh). Then use sessions_read with sessionId and seq to read the surrounding turns.",
+      "Full-text search across the verbatim log of all past opencode, Claude Code and claude.ai sessions (user turns, assistant text, reasoning, tool calls with their full input and output) using SQLite FTS5 MATCH syntax (porter unicode61 tokenizer; quoted phrases, AND, OR, NOT, prefix*; quote terms containing '-', '.', '/' or ':'). Lower scores rank better. Filter by sessionIds, fromDate, toDate, directory, source (opencode|claude|archive|web|claude-memory|web-memory|shell/zsh), role (user|assistant|system|tool) or kinds (text|reasoning|tool|error|synthetic|compaction|summary = claude.ai's own conversation summary|memory = a version of a memory file|shell = a command typed in zsh). Then use sessions_read with sessionId and seq to read the surrounding turns. Hits from your own session that are still in your context (since its last compaction) are left out, skippedOwn counts them; what was compacted away stays searchable.",
     input: {
       type: "object",
       properties: {
@@ -302,6 +379,7 @@ export const TOOL_SPECS = [
         role: { type: "string", enum: ["user", "assistant", "system", "tool"] },
         kinds: { type: "array", items: { type: "string", enum: [...KINDS] } },
         ...dateFilters,
+        ...includeCurrent,
         limit: { type: "integer", minimum: 1 },
       },
       required: ["query"],
@@ -312,7 +390,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_read",
     description:
-      "Read verbatim turns of one past session from the raw session log (each turn includes model when known). fromSeq/toSeq are 0-based turn indices (inclusive) - read a window around a search hit, e.g. seq-5..seq+10. kinds filters turn kinds (e.g. ['text'] to skip tool noise).",
+      "Read verbatim turns of one past session from the raw session log (each turn includes model when known). fromSeq/toSeq are 0-based turn indices (inclusive) - read a window around a search hit, e.g. seq-5..seq+10. kinds filters turn kinds (e.g. ['text'] to skip tool noise). In your own session it stops where your context begins (skippedOwn.fromSeq).",
     input: {
       type: "object",
       properties: {
@@ -321,6 +399,7 @@ export const TOOL_SPECS = [
         toSeq: { type: "integer", minimum: 0 },
         kinds: { type: "array", items: { type: "string", enum: [...KINDS] } },
         limit: { type: "integer", minimum: 1 },
+        ...includeCurrent,
       },
       required: ["sessionId"],
       additionalProperties: false,
@@ -330,10 +409,10 @@ export const TOOL_SPECS = [
   {
     name: "sessions_query",
     description:
-      "Run one read-only SQLite SELECT/WITH over the raw session log index. Tables: sessions(session_id, source, session_index, date, ts, updated_ts, title, directory, agent, parent_id, turn_count, preview) and turns(id, session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content, model); turns.model is the model that answered (opencode 'provider/id' e.g. 'zai-coding-plan/glm-5.3-flash', Claude Code model id on claude/archive; exact on assistant turns, inferred from the nearest reply in the session on user/system turns, NULL where no log has it: web, prompt-history-only archive, memories, shell); source is 'opencode', 'claude', 'archive' (older Claude Code conversations from backups, agent 'prompt-history' = user prompts only) 'web' (claude.ai chats from the data export), 'claude-memory' (Claude Code auto-memory files: session per file, turn per version, kind 'memory') 'web-memory' (claude.ai's memory, turn per changed export) or 'shell/zsh' (commands the user typed, session per day, kind 'shell'); FTS5 table turns_fts(content) with rowid = turns.id. date is local 'YYYY/MM/DD HH:MM', ts is epoch ms. Good for counting, chronological scans, date ranges, model usage (WHERE model = ...), LIKE/GLOB, or which tools ran with what input.",
+      "Run one read-only SQLite SELECT/WITH over the raw session log index. Tables: sessions(session_id, source, session_index, date, ts, updated_ts, title, directory, agent, parent_id, turn_count, preview) and turns(id, session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content, model); turns.model is the model that answered (opencode 'provider/id' e.g. 'zai-coding-plan/glm-5.3-flash', Claude Code model id on claude/archive; exact on assistant turns, inferred from the nearest reply in the session on user/system turns, NULL where no log has it: web, prompt-history-only archive, memories, shell); source is 'opencode', 'claude', 'archive' (older Claude Code conversations from backups, agent 'prompt-history' = user prompts only) 'web' (claude.ai chats from the data export), 'claude-memory' (Claude Code auto-memory files: session per file, turn per version, kind 'memory') 'web-memory' (claude.ai's memory, turn per changed export) or 'shell/zsh' (commands the user typed, session per day, kind 'shell'); FTS5 table turns_fts(content) with rowid = turns.id. date is local 'YYYY/MM/DD HH:MM', ts is epoch ms. Good for counting, chronological scans, date ranges, model usage (WHERE model = ...), LIKE/GLOB, or which tools ran with what input. turns and sessions leave out your own session's turns that are still in your context (skippedOwn); main.turns and main.sessions hold everything.",
     input: {
       type: "object",
-      properties: { sql: { type: "string" } },
+      properties: { sql: { type: "string" }, ...includeCurrent },
       required: ["sql"],
       additionalProperties: false,
     },

@@ -108,6 +108,7 @@ the exports). Both on by default; disable with the options above or
 | `TARDIGRADE_CLAUDE_HISTORY` | history.jsonl path |
 | `TARDIGRADE_CLAUDE_MEMORY` / `TARDIGRADE_WEB_MEMORY` | `0` = skip that memory source |
 | `TARDIGRADE_INDEX_DB` | index location - **pass this to every CLI dry-run**, not just `sync`: the sync-first behavior means `search`/`read`/`query` also touch the index |
+| `TARDIGRADE_SESSION_ID` | the calling session, whose turns since its last compaction are left out. default: found on its own (README, "The calling session is left out"); empty = leave nothing out |
 
 ## 5. CLI
 
@@ -117,6 +118,7 @@ bun run src/cli.ts backfill-model            # fill turns.model on pre-v5 rows (
 bun run src/cli.ts search '{"query":"hydrascale \"1.8.0\""}'
 bun run src/cli.ts read '{"sessionId":"ses_...","fromSeq":10,"toSeq":20}'
 bun run src/cli.ts query '{"sql":"select kind, count(*) from turns group by kind"}'
+bun run src/cli.ts search --no-session '{"query":"..."}'   # keep the calling session's own turns in (--session <id> names one)
 bun test    # synthetic opencode.db, both assistant content shapes
 ```
 

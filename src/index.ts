@@ -43,7 +43,7 @@ function systemBlock(sessionID: string): string {
     "- sessions_query: read-only SQL over sessions/turns (turns.model = model per turn where known, NULL on web/prompt-history/memory/shell)",
     "This log is the lossless ground truth. Curated memory (memory_* tools, MEMORY.md) is a distilled summary that can miss details or be stale. Search the log when the user refers to earlier work (\"last time\", \"that error\", \"what did we decide about X\", \"how did we fix Y\"), when you need an exact command, path, error message, config value or decision from a past session, or when curated memory is missing or may be outdated.",
     "How: sessions_search with distinctive terms first (quote terms with '-', '.', '/' or ':'), sessions_read around the best hits (seq-5..seq+10), refine and repeat; use sessions_query for counts and date ranges. Prefer the most recent evidence and state the session date when you rely on it. Verify against the current state of files before acting on old facts.",
-    `The current session (${sessionID}) is in the log too; ignore its hits unless you need text that was compacted away.`,
+    `Your own session (${sessionID}) is in the log too: its turns since the last compaction are left out of every result (you have them), the part compacted away stays searchable.`,
   ].join("\n")
 }
 
@@ -100,11 +100,13 @@ export default {
             description: spec.description,
             input: spec.input,
             options: { codemode: false },
-            async execute(input: unknown) {
+            async execute(input: unknown, context?: { sessionID?: unknown }) {
               // closed loop: catch up with the log right before every lookup (ms when incremental)
               syncAll(Number.POSITIVE_INFINITY)
               try {
-                const result = spec.run(opts.indexDb, DEFAULT_POLICY, input ?? {})
+                // the calling session: its turns since the last compaction are left out (src/caller.ts)
+                const caller = { sessionId: typeof context?.sessionID === "string" ? context.sessionID : null }
+                const result = spec.run(opts.indexDb, DEFAULT_POLICY, input ?? {}, caller)
                 const warn = lastError ? { syncWarning: `index may be stale: ${lastError}` } : {}
                 return { content: JSON.stringify({ ...result, ...warn }) }
               } catch (e) {
