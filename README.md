@@ -8,6 +8,12 @@ and Tardigrade's `sessions` library
 See [INSTALL.md](INSTALL.md) for the complete install guide (opencode plugin,
 Claude Code MCP server, archive + claude.ai import, env overrides).
 
+**There is a faster version in Rust: [tardigrade-rs](https://github.com/sophronesis/tardigrade-rs).**
+Same index file, same tools, same answers, a call is 3 to 9 times faster
+([charts](https://github.com/sophronesis/tardigrade-rs#how-much-faster)). Both can work on one
+index at the same time. Switching the zsh source on or off and migrating an older index still
+need this version.
+
 The idea: don't compress conversations into curated memories at write time. Keep
 the event log lossless and let the agent search it itself (closed-loop FTS5 + SQL).
 
