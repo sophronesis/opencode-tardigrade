@@ -13,6 +13,9 @@
  * curated memory stores, every version of them: claude-memory (Claude Code auto
  * memory files) and web-memory (claude.ai memory from the exports). And, opt-in,
  * shell/zsh: the commands typed in zsh, with credentials taken out.
+ *
+ * Each sync also marks the turns that ran right after a safeguards flag
+ * (src/flagged.ts): the tools leave them out.
  */
 
 import { syncClaude, syncClaudeHistory } from "./sources/claude.js"
@@ -21,6 +24,7 @@ import { syncClaudeMemory, syncWebMemory } from "./sources/memory.js"
 import { type ShellPaths, syncShell } from "./sources/shell.js"
 import { syncWeb } from "./sources/web.js"
 import { backfillModels } from "./model-backfill.js"
+import { scanFlags } from "./flagged.js"
 import { openIndex, Writer } from "./store.js"
 
 export { fmtDate } from "./store.js"
@@ -80,6 +84,8 @@ export function sync(opts: SyncOptions, budget = Number.POSITIVE_INFINITY): Sync
         cc.sessions += syncClaudeMemory(idx, w, opts.claudeProjectsDir ?? null, opts.archiveDirs ?? []).sessions
       if (cc.done && opts.webMemory !== false && opts.webDirs?.length) cc.sessions += syncWebMemory(idx, w, opts.webDirs).sessions
       if (cc.done && opts.shell) cc.sessions += syncShell(idx, w, opts.shell).sessions
+      // windows of turns run right after a safeguards flag, for the new turns (any process may have written them)
+      scanFlags(idx)
       idx
         .query("INSERT INTO meta (key, value) VALUES ('last_sync_ms', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
         .run(String(t0))

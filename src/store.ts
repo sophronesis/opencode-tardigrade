@@ -13,6 +13,7 @@ import { dirname } from "node:path"
 // From v2 on the index holds Claude Code transcripts that may be gone from disk: migrate, never drop.
 // v3: file_watermarks keyed by session (copies of one transcript share it), history_sessions.
 // v5: turns.model (opencode providerID/id, Claude Code message.model; inferred on non-assistant turns).
+// flagged (src/flagged.ts) needs no version: created when missing, filled and caught up by the scan in sync().
 export const SCHEMA_VERSION = 5
 
 /**
@@ -182,6 +183,12 @@ export function openIndex(path: string): Database {
     CREATE INDEX IF NOT EXISTS turns_call_idx ON turns(session_id, call_id) WHERE call_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS turns_model_idx ON turns(model) WHERE model IS NOT NULL;
     CREATE INDEX IF NOT EXISTS sessions_ts_idx ON sessions(ts);
+    CREATE TABLE IF NOT EXISTS flagged (
+      session_id TEXT NOT NULL,
+      from_seq INTEGER NOT NULL,
+      to_seq INTEGER,
+      PRIMARY KEY (session_id, from_seq)
+    ) WITHOUT ROWID;
     CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(
       content,
       content='turns',
@@ -239,6 +246,7 @@ export class Writer {
       sessTurns: db.query("SELECT id, content FROM turns WHERE session_id = ?"),
       delTurns: db.query("DELETE FROM turns WHERE session_id = ?"),
       delSess: db.query("DELETE FROM sessions WHERE session_id = ?"),
+      delFlags: db.query("DELETE FROM flagged WHERE session_id = ?"),
     }
   }
 
@@ -308,6 +316,8 @@ export class Writer {
     for (const r of this.q.sessTurns.all(id) as { id: number; content: string }[]) this.q.delFts.run(r.id, r.content)
     this.q.delTurns.run(id)
     this.q.delSess.run(id)
+    // the turns come back with new ids, the flag scan looks at them again
+    this.q.delFlags.run(id)
   }
 }
 

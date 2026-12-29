@@ -43,7 +43,7 @@ function systemBlock(sessionID: string): string {
     "- sessions_query: read-only SQL over sessions/turns (turns.model = model per turn where known, NULL on web/prompt-history/memory/shell)",
     "This log is the lossless ground truth. Curated memory (memory_* tools, MEMORY.md) is a distilled summary that can miss details or be stale. Search the log when the user refers to earlier work (\"last time\", \"that error\", \"what did we decide about X\", \"how did we fix Y\"), when you need an exact command, path, error message, config value or decision from a past session, or when curated memory is missing or may be outdated.",
     "How: sessions_search with distinctive terms first (quote terms with '-', '.', '/' or ':'), sessions_read around the best hits (seq-5..seq+10), refine and repeat; use sessions_query for counts and date ranges. Prefer the most recent evidence and state the session date when you rely on it. Verify against the current state of files before acting on old facts.",
-    `Your own session (${sessionID}) is in the log too: its turns since the last compaction are left out of every result (you have them), the part compacted away stays searchable.`,
+    `Your own session (${sessionID}) is in the log too: its turns since the last compaction are left out of every result (you have them), the part compacted away stays searchable. Turns that ran right after a safeguards flag are left out as well (skippedFlagged): they get the session reading them flagged too.`,
   ].join("\n")
 }
 

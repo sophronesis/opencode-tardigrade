@@ -83,6 +83,33 @@ Who is calling ([`src/caller.ts`](src/caller.ts)):
 - `TARDIGRADE_SESSION_ID=<id>` overrides that, `TARDIGRADE_SESSION_ID=` (empty) turns it off;
   the CLI also takes `--session <id>` and `--no-session`
 
+## Turns right after a safeguards flag are left out
+
+When Claude's safeguards block a reply ("API Error: Opus 5.6's safeguards flagged this
+message"), the thread often goes on with another model: T3 code hands it over, by hand or on
+its own with the safeguard-fallback patch of [t3code-patches](https://github.com/sophronesis/t3code-patches).
+The new session opens with a `Context handoff` (the whole thread, flagged part included) and
+runs "Continue where you left off." Those turns repeat what got flagged, and a session that
+reads them back gets flagged too, whatever it was about. So the tools leave out the turns that
+ran right after a flag ([`src/flagged.ts`](src/flagged.ts)):
+
+- a window opens at an error turn with the safeguards text (older wordings: "content filtering
+  policy", "Usage Policy"), from the first turn of that message, and at a handoff whose
+  `[Historical assistant; error; ...]` item carries such an error. Quotes of the error in tool
+  output or in a reply don't count
+- it closes at the next message the user wrote (handoffs and T3's own "Continue where you left
+  off." don't count); with none yet it stays open, and new turns of that session fall in
+- `sessions_search` drops hits inside a window and counts them: `skippedFlagged: {hits}`
+- `sessions_list` hides sessions that are one open window from their first turn: `skippedFlagged: {sessions}`
+- `sessions_read` skips the windows and names them: `skippedFlagged: {windows: [{fromSeq, toSeq}]}`
+  (`toSeq` = first turn after, `null` = to the end)
+- `sessions_query`: the `turns` / `sessions` views leave them out too, the windows are in
+  `flagged(session_id, from_seq, to_seq)`; `main.turns` / `main.sessions` hold everything
+- `includeFlagged: true` on any tool turns it off for that call
+
+Every sync looks at the turns added since the last one (`meta.flag_scan_id`), so turns written
+by an older tardigrade process are picked up by the next one that knows the table.
+
 ## MCP mode (Claude Code)
 
 The same four tools over the same index are also exposed as a stdio MCP

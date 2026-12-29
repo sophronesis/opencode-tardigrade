@@ -6,6 +6,7 @@
 
 import { Database } from "bun:sqlite"
 import { type Caller, NO_CALLER } from "./caller.js"
+import { type FlagWindow, flaggedSql, loadWindows, sqlList, wholeSessions, windowIdRanges, windowTurns } from "./flagged.js"
 
 export interface Policy {
   readonly maxListResults: number
@@ -59,6 +60,11 @@ function ownLive(db: Database, caller: Caller, input: any): Own | null {
     .query("SELECT MAX(seq) AS seq FROM turns WHERE session_id = ? AND kind = 'compaction'")
     .get(caller.sessionId) as { seq: number | null } | null
   return { sessionId: caller.sessionId, fromSeq: r?.seq ?? 0 }
+}
+
+/** windows of turns run right after a safeguards flag (src/flagged.ts), none with includeFlagged */
+function flagWindows(db: Database, input: any): FlagWindow[] {
+  return input.includeFlagged === true ? [] : loadWindows(db)
 }
 
 function int(v: unknown, name: string, min: number): number | undefined {
@@ -115,6 +121,14 @@ export function sessionsList(indexDb: string, policy: Policy, input: any, caller
       where.push("s.session_id != ?")
       params.push(own.sessionId)
     }
+    // sessions that are flagged from their first turn on: nothing in them to show
+    const whole = wholeSessions(flagWindows(db, input))
+    let flagged = 0
+    if (whole.length) {
+      const ids = sqlList(whole)
+      flagged = (db.query(`SELECT COUNT(*) AS n FROM sessions s WHERE ${[...where, `s.session_id IN (${ids})`].join(" AND ")}`).get(...params) as { n: number }).n
+      where.push(`s.session_id NOT IN (${ids})`)
+    }
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : ""
     const total = (db.query(`SELECT COUNT(*) AS n FROM sessions s ${clause}`).get(...params) as { n: number }).n
     const cursor = int(input.cursor, "cursor", 0) ?? 0
@@ -133,6 +147,7 @@ export function sessionsList(indexDb: string, policy: Policy, input: any, caller
       sessions: rows,
       nextCursor: cursor + rows.length < total ? cursor + rows.length : null,
       ...(skipped && own ? { skippedOwn: { sessionId: own.sessionId } } : {}),
+      ...(flagged ? { skippedFlagged: { sessions: flagged } } : {}),
     }
   })
 }
@@ -166,6 +181,9 @@ export function sessionsSearch(indexDb: string, policy: Policy, input: any, call
     const own = ownLive(db, caller, input)
     const ownClause = "t.session_id = ? AND t.seq >= ?"
     const ownParams = own ? [own.sessionId, own.fromSeq] : []
+    // turns run right after a safeguards flag get the reader flagged too: left out, only counted
+    const ws = flagWindows(db, input)
+    const fl = flaggedSql(ws, "t")
     const from = `FROM turns_fts
          JOIN turns t ON t.id = turns_fts.rowid
          JOIN sessions s ON s.session_id = t.session_id
@@ -195,7 +213,7 @@ export function sessionsSearch(indexDb: string, policy: Policy, input: any, call
       `SELECT t.session_id, t.source, t.session_index, t.date, t.seq, t.role, t.kind, t.tool, t.model, s.title,
                 bm25(turns_fts) AS score,
                 snippet(turns_fts, 0, '[', ']', '...', ${policy.maxSnippetTokens}) AS snippet
-         ${from}${own ? ` AND NOT (${ownClause})` : ""}
+         ${from}${own ? ` AND NOT (${ownClause})` : ""}${fl ? ` AND NOT ${fl}` : ""}
          ORDER BY score
          LIMIT ?`,
       [...ownParams, limit + 1],
@@ -223,11 +241,20 @@ export function sessionsSearch(indexDb: string, policy: Policy, input: any, call
     })
     // params[0] is the query that worked, rewritten or not
     const skipped = own ? (db.query(`SELECT COUNT(*) AS n ${from} AND ${ownClause}`).get(...params, ...ownParams) as { n: number }).n : 0
+    // counted span by span: FTS5 then reads only the parts of its lists the windows cover
+    let flagged = 0
+    if (fl) {
+      const count = db.query(
+        `SELECT COUNT(*) AS n ${from} AND turns_fts.rowid BETWEEN ? AND ? AND ${fl}${own ? ` AND NOT (${ownClause})` : ""}`,
+      )
+      for (const [lo, hi] of windowIdRanges(db, ws)) flagged += (count.get(...params, lo, hi, ...ownParams) as { n: number }).n
+    }
     return {
       ...(rewrittenQuery ? { rewrittenQuery } : {}),
       hits,
       more,
       ...(skipped && own ? { skippedOwn: { sessionId: own.sessionId, fromSeq: own.fromSeq, hits: skipped } } : {}),
+      ...(flagged ? { skippedFlagged: { hits: flagged } } : {}),
     }
   })
 }
@@ -266,10 +293,14 @@ export function sessionsRead(indexDb: string, policy: Policy, input: any, caller
     const limit = Math.min(int(input.limit, "limit", 1) ?? policy.maxReadTurns, policy.maxReadTurns)
     const kinds = Array.isArray(input.kinds) && input.kinds.length > 0 ? input.kinds.map(String) : null
     const kindClause = kinds ? `AND kind IN (${kinds.map(() => "?").join(", ")})` : ""
+    // the turns run right after a safeguards flag are skipped, the windows say where
+    const ws = flagWindows(db, input).filter((w) => w.sessionId === sessionId)
+    const flagClause = ws.map((w) => ` AND NOT (seq >= ${w.fromSeq}${w.toSeq === null ? "" : ` AND seq < ${w.toSeq}`})`).join("")
+    const gaps = ws.filter((w) => w.fromSeq <= upTo && (w.toSeq === null || w.toSeq > fromSeq)).map((w) => ({ fromSeq: w.fromSeq, toSeq: w.toSeq }))
     const rows = db
       .query(
         `SELECT seq, date, role, kind, tool, model, content FROM turns
-         WHERE session_id = ? AND seq >= ? AND seq <= ? ${kindClause}
+         WHERE session_id = ? AND seq >= ? AND seq <= ? ${kindClause}${flagClause}
          ORDER BY seq LIMIT ?`,
       )
       .all(sessionId, fromSeq, upTo, ...(kinds ?? []), limit + 1) as any[]
@@ -294,6 +325,7 @@ export function sessionsRead(indexDb: string, policy: Policy, input: any, caller
       turns,
       more,
       ...(own && toSeq >= own.fromSeq ? { skippedOwn: { fromSeq: own.fromSeq } } : {}),
+      ...(gaps.length ? { skippedFlagged: { windows: gaps } } : {}),
     }
   })
 }
@@ -304,6 +336,7 @@ export function sessionsQuery(indexDb: string, policy: Policy, input: any, calle
   if (sql.length > policy.maxQueryChars) throw new Error(`sql exceeds maxQueryChars ${policy.maxQueryChars}`)
   if (!/^(SELECT|WITH)\b/i.test(sql)) throw new Error("only read-only SELECT or WITH queries are allowed")
   let own: Own | null = null
+  let flagged = 0
   return withDb(
     indexDb,
     (db) => {
@@ -316,16 +349,29 @@ export function sessionsQuery(indexDb: string, policy: Policy, input: any, calle
         truncated: c.truncated,
         moreRows: all.length > policy.maxSqlRows,
         ...(own ? { skippedOwn: { sessionId: own.sessionId, fromSeq: own.fromSeq } } : {}),
+        ...(flagged ? { skippedFlagged: { turns: flagged } } : {}),
       }
     },
     (db) => {
       // the caller's turns since its last compaction (all of them without one) are in its context already.
       // temp views win over main tables for unqualified names, on this connection only; main.turns has everything
+      // and the turns run right after a safeguards flag, as in the other tools
       own = ownLive(db, caller, input)
-      if (!own) return
-      const id = `'${own.sessionId.replace(/'/g, "''")}'`
-      db.exec(`CREATE TEMP VIEW turns AS SELECT * FROM main.turns WHERE NOT (session_id = ${id} AND seq >= ${Math.trunc(own.fromSeq)})`)
-      if (own.fromSeq === 0) db.exec(`CREATE TEMP VIEW sessions AS SELECT * FROM main.sessions WHERE session_id != ${id}`)
+      const ws = flagWindows(db, input)
+      const fl = flaggedSql(ws, "t")
+      const whole = wholeSessions(ws)
+      const id = own ? `'${own.sessionId.replace(/'/g, "''")}'` : ""
+      const turnsWhere = [
+        ...(own ? [`NOT (t.session_id = ${id} AND t.seq >= ${Math.trunc(own.fromSeq)})`] : []),
+        ...(fl ? [`NOT ${fl}`] : []),
+      ]
+      const sessionsWhere = [
+        ...(own && own.fromSeq === 0 ? [`session_id != ${id}`] : []),
+        ...(whole.length ? [`session_id NOT IN (${sqlList(whole)})`] : []),
+      ]
+      if (turnsWhere.length) db.exec(`CREATE TEMP VIEW turns AS SELECT * FROM main.turns t WHERE ${turnsWhere.join(" AND ")}`)
+      if (sessionsWhere.length) db.exec(`CREATE TEMP VIEW sessions AS SELECT * FROM main.sessions WHERE ${sessionsWhere.join(" AND ")}`)
+      flagged = windowTurns(db, ws)
     },
   )
 }
@@ -347,13 +393,18 @@ const includeCurrent = {
     type: "boolean",
     description: "default false: the turns of your own session that are still in your context (since its last compaction) are left out",
   },
+  includeFlagged: {
+    type: "boolean",
+    description:
+      "default false: the turns that ran right after a safeguards flag are left out (the flag, and the run that continued the thread on another model, up to the user's next message): they repeat what got flagged and get the session reading them flagged too. Only when the user asks for exactly those turns",
+  },
 }
 
 export const TOOL_SPECS = [
   {
     name: "sessions_list",
     description:
-      "List past opencode, Claude Code and claude.ai sessions and memories (all projects) from the raw session log, newest first, with sessionId, source, date, title, directory, turnCount and a first-user-turn preview. Filter by fromDate/toDate/directory/source, paginate with cursor and limit, order 'asc' for chronological. Your own session is left out while all of it is still in your context.",
+      "List past opencode, Claude Code and claude.ai sessions and memories (all projects) from the raw session log, newest first, with sessionId, source, date, title, directory, turnCount and a first-user-turn preview. Filter by fromDate/toDate/directory/source, paginate with cursor and limit, order 'asc' for chronological. Your own session is left out while all of it is still in your context, and so are sessions that only hold turns run right after a safeguards flag (skippedFlagged).",
     input: {
       type: "object",
       properties: {
@@ -370,7 +421,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_search",
     description:
-      "Full-text search across the verbatim log of all past opencode, Claude Code and claude.ai sessions (user turns, assistant text, reasoning, tool calls with their full input and output) using SQLite FTS5 MATCH syntax (porter unicode61 tokenizer; quoted phrases, AND, OR, NOT, prefix*; quote terms containing '-', '.', '/' or ':'). Lower scores rank better. Filter by sessionIds, fromDate, toDate, directory, source (opencode|claude|archive|web|claude-memory|web-memory|shell/zsh), role (user|assistant|system|tool) or kinds (text|reasoning|tool|error|synthetic|compaction|summary = claude.ai's own conversation summary|memory = a version of a memory file|shell = a command typed in zsh). Then use sessions_read with sessionId and seq to read the surrounding turns. Hits from your own session that are still in your context (since its last compaction) are left out, skippedOwn counts them; what was compacted away stays searchable.",
+      "Full-text search across the verbatim log of all past opencode, Claude Code and claude.ai sessions (user turns, assistant text, reasoning, tool calls with their full input and output) using SQLite FTS5 MATCH syntax (porter unicode61 tokenizer; quoted phrases, AND, OR, NOT, prefix*; quote terms containing '-', '.', '/' or ':'). Lower scores rank better. Filter by sessionIds, fromDate, toDate, directory, source (opencode|claude|archive|web|claude-memory|web-memory|shell/zsh), role (user|assistant|system|tool) or kinds (text|reasoning|tool|error|synthetic|compaction|summary = claude.ai's own conversation summary|memory = a version of a memory file|shell = a command typed in zsh). Then use sessions_read with sessionId and seq to read the surrounding turns. Hits from your own session that are still in your context (since its last compaction) are left out, skippedOwn counts them; what was compacted away stays searchable. Hits in turns run right after a safeguards flag are left out too (skippedFlagged counts them): they get the session reading them flagged.",
     input: {
       type: "object",
       properties: {
@@ -390,7 +441,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_read",
     description:
-      "Read verbatim turns of one past session from the raw session log (each turn includes model when known). fromSeq/toSeq are 0-based turn indices (inclusive) - read a window around a search hit, e.g. seq-5..seq+10. kinds filters turn kinds (e.g. ['text'] to skip tool noise). In your own session it stops where your context begins (skippedOwn.fromSeq).",
+      "Read verbatim turns of one past session from the raw session log (each turn includes model when known). fromSeq/toSeq are 0-based turn indices (inclusive) - read a window around a search hit, e.g. seq-5..seq+10. kinds filters turn kinds (e.g. ['text'] to skip tool noise). In your own session it stops where your context begins (skippedOwn.fromSeq). Turns run right after a safeguards flag are skipped: skippedFlagged.windows (fromSeq up to before toSeq, null = to the end).",
     input: {
       type: "object",
       properties: {
@@ -409,7 +460,7 @@ export const TOOL_SPECS = [
   {
     name: "sessions_query",
     description:
-      "Run one read-only SQLite SELECT/WITH over the raw session log index. Tables: sessions(session_id, source, session_index, date, ts, updated_ts, title, directory, agent, parent_id, turn_count, preview) and turns(id, session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content, model); turns.model is the model that answered (opencode 'provider/id' e.g. 'zai-coding-plan/glm-5.3-flash', Claude Code model id on claude/archive; exact on assistant turns, inferred from the nearest reply in the session on user/system turns, NULL where no log has it: web, prompt-history-only archive, memories, shell); source is 'opencode', 'claude', 'archive' (older Claude Code conversations from backups, agent 'prompt-history' = user prompts only) 'web' (claude.ai chats from the data export), 'claude-memory' (Claude Code auto-memory files: session per file, turn per version, kind 'memory') 'web-memory' (claude.ai's memory, turn per changed export) or 'shell/zsh' (commands the user typed, session per day, kind 'shell'); FTS5 table turns_fts(content) with rowid = turns.id. date is local 'YYYY/MM/DD HH:MM', ts is epoch ms. Good for counting, chronological scans, date ranges, model usage (WHERE model = ...), LIKE/GLOB, or which tools ran with what input. turns and sessions leave out your own session's turns that are still in your context (skippedOwn); main.turns and main.sessions hold everything.",
+      "Run one read-only SQLite SELECT/WITH over the raw session log index. Tables: sessions(session_id, source, session_index, date, ts, updated_ts, title, directory, agent, parent_id, turn_count, preview) and turns(id, session_id, source, session_index, seq, msg_seq, msg_id, ts, date, role, kind, tool, call_id, content, model); turns.model is the model that answered (opencode 'provider/id' e.g. 'zai-coding-plan/glm-5.3-flash', Claude Code model id on claude/archive; exact on assistant turns, inferred from the nearest reply in the session on user/system turns, NULL where no log has it: web, prompt-history-only archive, memories, shell); source is 'opencode', 'claude', 'archive' (older Claude Code conversations from backups, agent 'prompt-history' = user prompts only) 'web' (claude.ai chats from the data export), 'claude-memory' (Claude Code auto-memory files: session per file, turn per version, kind 'memory') 'web-memory' (claude.ai's memory, turn per changed export) or 'shell/zsh' (commands the user typed, session per day, kind 'shell'); FTS5 table turns_fts(content) with rowid = turns.id. date is local 'YYYY/MM/DD HH:MM', ts is epoch ms. Good for counting, chronological scans, date ranges, model usage (WHERE model = ...), LIKE/GLOB, or which tools ran with what input. turns and sessions leave out your own session's turns that are still in your context (skippedOwn) and the turns run right after a safeguards flag (skippedFlagged; windows in flagged(session_id, from_seq, to_seq), to_seq = first turn after, NULL = to the end); main.turns and main.sessions hold everything.",
     input: {
       type: "object",
       properties: { sql: { type: "string" }, ...includeCurrent },
